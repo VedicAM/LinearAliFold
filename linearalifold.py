@@ -27,6 +27,8 @@ def get_args():
     parser.add_argument('-T', "--threshknot-file", type=str, help="Threshknot structure save path", default="")
     parser.add_argument('-C', "--centroid-file", type=str, help="Centroid structure save path", default="")
 
+    parser.add_argument('-R', '--ribosum_file', type=str, help="Ribosum delta file path", default="")
+    parser.add_argument('-u', '--constraint_sequence', type=str, help="Constraint sequence", default="")
 
     parser.add_argument('-m', "--multi-approx", action="store_true", help="Use multiloop approximation (DEFAULT=FALSE)")
     parser.add_argument('-o', "--non-lazy", action="store_false", help="Do not use lazy outside (DEFAULT=TRUE)")
@@ -53,7 +55,10 @@ def main():
             args.bpp_file,
             args.mea_file,
             args.threshknot_file,
-            args.centroid_file
+            args.centroid_file,
+
+            args.ribosum_file,
+            args.constraint_sequence
         ]
     
     cmd = ["%s/%s" % (os.path.dirname(os.path.abspath(__file__)), \

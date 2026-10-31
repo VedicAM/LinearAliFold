@@ -212,7 +212,8 @@ class BeamCKYParser {
         string bpp_file_name = "",
         string mea_file_name = "",
         string threshknot_file_name = "",
-        string centroid_file_name = ""
+        string centroid_file_name = "",
+        string constraint_string = ""
     );
 
     int beam;
@@ -222,6 +223,7 @@ class BeamCKYParser {
     string mea_file_name;
     string threshknot_file_name;
     string centroid_file_name;
+    string constraint_string;
 
     float bpp_cutoff = 0.0;
     float mea_gamma = 2.0;
@@ -263,6 +265,15 @@ class BeamCKYParser {
     string predict_centroid(double gamma, int* bp_num = NULL, double* etp = NULL);
 
     void postprocess();
+
+    // Dot-bracket hard constraints, indexed by alignment column (0-based internally).
+    vector<int> constraint_partner;
+    vector<char> constraint_symbols;
+    vector<unsigned char> constraint_must_pair;
+    vector<unsigned char> constraint_must_unpaired;
+    void initialize_constraints();
+    bool pair_allowed_by_constraint(int i, int j) const;
+    bool can_be_unpaired(int i, int j) const;
 
 
     double _make_pscores_ij(int i, int j);

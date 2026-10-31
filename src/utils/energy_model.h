@@ -24,6 +24,14 @@
 #define NUM_TO_NUC(x) (x == -1 ? -1 : (((x == 4 or x == 5) ? 0 : (x + 1))))
 #define NUM_TO_PAIR(x, y) (x == 0 ? (y == 3 ? 5 : 7) : (x == 1 ? (y == 2 ? 1 : 7) : (x == 2 ? (y == 1 ? 2 : (y == 3 ? 3 : 7)) : (x == 3 ? (y == 2 ? 4 : (y == 0 ? 6 : 7)) : 7))))
 
+static int BP_pair[5][5] =
+/* N  A  C  G  U*/
+{{ 0, 0, 0, 0, 0},
+ { 0, 0, 0, 0, 5},
+ { 0, 0, 0, 1, 0},
+ { 0, 0, 2, 0, 3},
+ { 0, 6, 0, 4, 0}};
+
 // Check if some specific loop energies are provided
 extern bool mismatch1nI37_exists;
 extern bool mismatch23I37_exists;

@@ -30,15 +30,16 @@ void BeamCKYParser::run_inside() {
 
     // start CKY decoding
 
-    if (seq_length > 0)
+    // Base cases represent prefixes whose nucleotides are all unpaired.
+    // Do not seed a base case if it would leave a required-paired position unpaired.
+    if (seq_length > 0 && can_be_unpaired(0, 0)) {
         bestC[0].set(-score_external_unpaired(0, 0), MANNER_C_eq_C_plus_U);
-    if (seq_length > 1)
-        bestC[1].set(-score_external_unpaired(0, 1), MANNER_C_eq_C_plus_U);
-
-    if (seq_length > 0)
         bestC[0].alpha = 0.0;
-    if (seq_length > 1)
+    }
+    if (seq_length > 1 && can_be_unpaired(0, 1)) {
+        bestC[1].set(-score_external_unpaired(0, 1), MANNER_C_eq_C_plus_U);
         bestC[1].alpha = 0.0;
+    }
 
     // for runtime statistics
     struct timeval parse_starttime, parse_endtime;
@@ -64,7 +65,7 @@ void BeamCKYParser::run_inside() {
                 jnext = get_cache_next_position(j, jnext);
             }
 
-            if (jnext != -1) {
+            if (jnext != -1 && can_be_unpaired(j + 1, jnext - 1)) {
                 value_type newscore = 0;
                 int tetra_hex_tri = -1;
 
@@ -114,7 +115,7 @@ void BeamCKYParser::run_inside() {
 
                 // 3. extend h(i, j) to h(i, jnext)
                 int jnext = get_cache_next_position(i, j);
-                if (jnext != -1) {
+                if (jnext != -1 && can_be_unpaired(i + 1, jnext - 1)) {
                     value_type newscore = 0;
                     int tetra_hex_tri = -1;
 
@@ -187,7 +188,9 @@ void BeamCKYParser::run_inside() {
 
                 // 2. extend (i, j) to (i, jnext)
                 int jnext = get_cache_next_position(i, j);
-                if (jnext != -1 && (smart_gap[jnext - 1] - smart_gap[j - 1] <= SINGLE_MAX_LEN)) {
+                if (jnext != -1 &&
+                    (smart_gap[jnext - 1] - smart_gap[j - 1] <= SINGLE_MAX_LEN) &&
+                    can_be_unpaired(j, jnext - 1)) {
                     int new_l1 = state.trace.paddings.l1;
                     int new_l2 = state.trace.paddings.l2 + jnext - j;
 
@@ -235,6 +238,11 @@ void BeamCKYParser::run_inside() {
                     for (int p = i - 1; p >= 0 && (smart_gap[i - 1] - smart_gap[p] <= SINGLE_MAX_LEN); --p) {
                         int q = get_cache_next_position(p, j);
                         while (q != -1 && ((smart_gap[i - 1] - smart_gap[p]) + (smart_gap[q - 1] - smart_gap[j]) <= SINGLE_MAX_LEN)) {
+                            // Positions between the inner and outer helices are unpaired.
+                            if (!can_be_unpaired(p + 1, i - 1) || !can_be_unpaired(j + 1, q - 1)) {
+                                q = get_cache_next_position(p, q);
+                                continue;
+                            }
                             // new state is of shape p..i..j..q
                             value_type newscore = 0;
                             for (int s = 0; s < n_seq; s++) {
@@ -502,7 +510,7 @@ void BeamCKYParser::run_inside() {
                 // 2. multi-loop (by extending M2 on the left)
                 for (int p = i - 1; p >= 0 && (smart_gap[i - 1] - smart_gap[p] <= SINGLE_MAX_LEN); --p) {
                     int q = get_cache_next_position(p, j);
-                    if (q != -1) {
+                    if (q != -1 && can_be_unpaired(p + 1, i - 1) && can_be_unpaired(j + 1, q - 1)) {
                         // the current shape is p..i M2 j..q
                         value_type newscore = 0;
                         if (!multi_approx) {
@@ -539,7 +547,7 @@ void BeamCKYParser::run_inside() {
                 int i = item.first;
                 State &state = item.second;
 
-                if (j < seq_length - 1) {
+                if (j < seq_length - 1 && can_be_unpaired(j + 1, j + 1)) {
                     value_type newscore = 0;
                     if (!multi_approx) {
                         for (int s = 0; s < n_seq; s++)
@@ -560,7 +568,7 @@ void BeamCKYParser::run_inside() {
         // beam of C
         {
             // C = C + U
-            if (j < seq_length - 1) {
+            if (j < seq_length - 1 && can_be_unpaired(j + 1, j + 1)) {
                 if (partition_mode) {
                     Fast_LogPlusEquals(bestC[j + 1].alpha, bestC[j].alpha);
                 } else {

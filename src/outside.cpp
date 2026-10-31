@@ -2,6 +2,7 @@
 #include <algorithm>
 
 #include "linearalifold.h"
+#include "linearpartition.h"
 #include "utils/ribo.h"
 
 using namespace std;
@@ -309,38 +310,118 @@ void BeamCKYParser::run_lazy_outside() {
 }
 
 
+
 void BeamCKYParser::cal_PairProb(State &viterbi)
 {
-    double kTn = double(kT) * MSA.size();
+    const int n_seq = static_cast<int>(MSA.size());
+    const double w = 0.5;
 
-    Pij.resize(seq_length);
-    for (int i = 0; i < seq_length; i++)
-        Pij[i].resize(seq_length - (i + 1));
+    if (n_seq == 0 || seq_length <= 0) {
+        return;
+    }
 
-    for (int j = 0; j < seq_length; j++)
-    {
-        for (auto &item : bestP[j])
-        {
-            int i = item.first;
-            State state = item.second;
-            // malikap: only divide by kT since pscore is already divided by n_seq
-            value_type temp_prob_inside = state.alpha + state.beta - viterbi.alpha;
-            if (temp_prob_inside > value_type(-9.91152))
-            {
-                value_type prob = Fast_Exp(temp_prob_inside);
-                if (prob > value_type(1.0))
-                    prob = value_type(1.0);
-                if (prob < value_type(bpp_cutoff))
-                    continue;
-                Pij[i][j - (i + 1)] = prob;
+    // Pij[i][j-i-1] stores the probability for alignment columns i < j.
+    Pij.assign(seq_length, {});
+    for (int i = 0; i < seq_length; ++i) {
+        Pij[i].assign(seq_length - i - 1, 0.0);
+    }
+
+    // 1. Alignment-level contribution: (1-w) * P_A(i,j).
+    for (int j = 0; j < seq_length; ++j) {
+        for (const auto &item : bestP[j]) {
+            const int i = item.first;
+            const State &state = item.second;
+
+            if (i < 0 || i >= j || j >= seq_length) {
+                continue;
             }
+
+            const value_type log_prob =
+                state.alpha + state.beta - viterbi.alpha;
+
+            // Match LinearPartition's numerical probability cutoff.
+            if (log_prob <= value_type(-9.91152)) {
+                continue;
+            }
+
+            const value_type prob =
+                std::min(Fast_Exp(log_prob), value_type(1.0));
+
+            Pij[i][j - i - 1] += (1.0 - w) * prob;
         }
     }
 
-    if (bpp_file_name.size() > 0) {
+    // 2. Individual-sequence contribution: (w/N) * sum_s P_s(i,j).
+    for (int s = 0; s < n_seq; ++s) {
+        const string &aligned_seq = MSA[s];
+
+        vector<int> sequence;
+        vector<int> s2a_index;
+        sequence.reserve(aligned_seq.size());
+        s2a_index.reserve(aligned_seq.size());
+
+        for (int col = 0; col < static_cast<int>(aligned_seq.size()); ++col) {
+            const char c = aligned_seq[col];
+
+            if (c == '-' || c == '.') {
+                continue;
+            }
+
+            // Encoding confirmed from the BP_pair table in the supplied
+            // LinearPartition source: N=0, A=1, C=2, G=3, U=4.
+            // T is treated as U; other ambiguous bases become unpairable N.
+            switch (c) {
+                case 'A': case 'a': sequence.push_back(1); break;
+                case 'C': case 'c': sequence.push_back(2); break;
+                case 'G': case 'g': sequence.push_back(3); break;
+                case 'U': case 'u':
+                case 'T': case 't': sequence.push_back(4); break;
+                default:            sequence.push_back(0); break;
+            }
+
+            s2a_index.push_back(col);
+        }
+
+        // LinearPartition's outside pass indexes _outer_sum[length-1].
+        // Skip an all-gap sequence to avoid an invalid access.
+        if (sequence.empty()) {
+            continue;
+        }
+
+        // Use 0.0 here so the mixture, rather than each component,
+        // determines which low-probability pairs survive downstream.
+        LinearPartition linear_partition(sequence, 100, 0.0);
+
+        unordered_map<pair<int, int>, float, hash_pair_p> seq_bpp;
+        linear_partition.Run(seq_bpp);
+
+        for (const auto &item : seq_bpp) {
+            const int p = item.first.first;
+            const int q = item.first.second;
+
+            if (p < 0 || q <= p ||
+                q >= static_cast<int>(s2a_index.size())) {
+                continue;
+            }
+
+            const int i = s2a_index[p];
+            const int j = s2a_index[q];
+
+            if (i < 0 || i >= j || j >= seq_length) {
+                continue;
+            }
+
+            Pij[i][j - i - 1] +=
+                static_cast<double>(item.second) * w / n_seq;
+        }
+    }
+
+    if (!bpp_file_name.empty()) {
         output_to_file(bpp_file_name, "a");
     }
 }
+
+
 
 void BeamCKYParser::threshknot() {
     vector<double> best_prob(seq_length, 0.0);
@@ -442,7 +523,6 @@ void BeamCKYParser::threshknot() {
         printf("%s\n\n", structure.c_str());
     }
 }
-
 
 
 void BeamCKYParser::get_mea(double gamma)
@@ -644,7 +724,7 @@ string BeamCKYParser::predict_centroid(double gamma, int* bp_num, double* etp) {
             if (Pij[i][j - (i + 1)] > bpp_threshold) {
                 paired_base[i].push_back(j);
             } else {
-                Pij[i][j - (i + 1)] = 0.0;
+               Pij[i][j - (i + 1)] = 0.0;
             }
         }
     }

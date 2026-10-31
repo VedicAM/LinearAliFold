@@ -5,12 +5,16 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stack>
 #include <string>
 #include <sys/time.h>
 #include <tuple>
 #include <unordered_map>
 #include <chrono>
+#include <cstdlib>
+#include <cstdio>
+
 
 #include "linearalifold.h"
 #include "utils/ribo.h"
@@ -242,44 +246,250 @@ void BeamCKYParser::sortM(value_type threshold,
 }
 
 
-double BeamCKYParser::_make_pscores_ij(int i, int j) // malikap: fixed this function
+static double covariation_mi(
+    int i,
+    int j,
+    const std::vector<std::vector<int>>& SS_fast,
+    int n_seq)
 {
-    auto n_seq = SS_fast[i].size();
+    // Joint counts for A, C, G, U at columns i and j.
+    int observed[4][4] = {};
+    int row_sum[4] = {};
+    int col_sum[4] = {};
+    int n_valid = 0;
 
-    int pfreq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    int type;
+    for (int s = 0; s < n_seq; ++s) {
+        const int a = SS_fast[i][s];
+        const int b = SS_fast[j][s];
 
+        // Exclude gaps (5), N/ambiguous bases (4),
+        // and any unexpected encoding.
+        if (a < 0 || a >= 4 || b < 0 || b >= 4)
+            continue;
+
+        ++observed[a][b];
+        ++row_sum[a];
+        ++col_sum[b];
+        ++n_valid;
+    }
+
+    if (n_valid == 0)
+        return 0.0;
+
+    // Mutual information in nats:
+    // MI = sum_ab p_ab * ln(p_ab / (p_a * p_b)).
+    double mi = 0.0;
+
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            const int count = observed[a][b];
+
+            if (count == 0)
+                continue;
+
+            const double expected =
+                static_cast<double>(row_sum[a]) *
+                static_cast<double>(col_sum[b]) /
+                static_cast<double>(n_valid);
+
+            if (expected <= 0.0)
+                continue;
+
+            mi += (static_cast<double>(count) / n_valid) *
+                  std::log(static_cast<double>(count) / expected);
+        }
+    }
+
+    // Protect against tiny negative floating-point errors.
+    return std::max(0.0, mi);
+}
+
+
+double BeamCKYParser::_make_pscores_ij(int i, int j) // malikap
+{
+    const int n_seq = static_cast<int>(SS_fast[i].size());
+
+    int pfreq[8] = {};
     for (int s = 0; s < n_seq; s++) {
+        int type;
         if (SS_fast[i][s] == 5 && SS_fast[j][s] == 5) {
             type = 7;
         } else {
-            type = get_AUCG_pair_type_CONTRAfold_indices(SS_fast[i][s], SS_fast[j][s]);
+            type = get_AUCG_pair_type_CONTRAfold_indices(
+                SS_fast[i][s], SS_fast[j][s]);
         }
-
         pfreq[type]++;
     }
+
     if (pfreq[0] * 2 + pfreq[7] > n_seq) {
         return NONE;
     }
 
-    double score = 0.;
-    for (int k = 1; k <= 6; k++) { /* ignore pairtype 7 (gap-gap) */
-        score += (double)pfreq[k] * (double)(pfreq[k] - 1) / 2 * (double)ribo[k][k];
+    double score = 0.0;
+    for (int k = 1; k <= 6; k++) {
+        score += static_cast<double>(pfreq[k]) *
+                 (pfreq[k] - 1) / 2.0 * ribo[k][k];
+
         for (int l = k + 1; l <= 6; l++) {
-            score += (double)pfreq[k] * (double)pfreq[l] * (double)ribo[k][l];
+            score += static_cast<double>(pfreq[k]) *
+                     pfreq[l] * ribo[k][l];
         }
     }
 
-    return (pscore_beta * (100 * score * inv_n - pscore_delta * 100 * (pfreq[0] + pfreq[7] * 0.25))) * (partition_mode ? inv_ktn : inv_n);
+    const double ribosum_score =
+        (pscore_beta *
+         (100.0 * score * inv_n
+          - pscore_delta * 100.0 *
+            (pfreq[0] + pfreq[7] * 0.25)))
+        * (partition_mode ? inv_ktn : inv_n);
+    
+    constexpr double neighbor_weighting = 1.0;
+
+    double mi = covariation_mi(i, j, SS_fast, n_seq);
+
+    // Inward stacked neighbor: (i+1, j-1)
+    if (i + 1 < j - 1 &&
+        j - 1 >= i + 1 + turn + 1) {
+        mi = std::max(mi, neighbor_weighting * covariation_mi(
+            i + 1, j - 1, SS_fast, n_seq));
+    }
+
+    // Outward stacked neighbor: (i-1, j+1)
+    if (i > 0 && j + 1 < seq_length &&
+        j + 1 >= (i - 1) + turn + 1) {
+        mi = std::max(mi, neighbor_weighting * covariation_mi(
+            i - 1, j + 1, SS_fast, n_seq));
+    }
+
+    constexpr double covariation_weight = 5.0;
+
+    return ribosum_score
+         + covariation_weight
+         * (partition_mode ? 1.0 : 100.0)
+         * mi / 1.386;
 }
 
+
+void BeamCKYParser::initialize_constraints() {
+    constraint_partner.assign(seq_length, -1);
+    constraint_symbols.assign(seq_length, '.');
+    constraint_must_pair.assign(seq_length, 0);
+    constraint_must_unpaired.assign(seq_length, 0);
+
+    if (constraint_string.empty())
+        return;
+
+    if (static_cast<int>(constraint_string.size()) != seq_length) {
+        fprintf(stderr,
+                "[FATAL] Constraint length (%zu) must equal alignment length (%d). "
+                "Constraints use alignment-column positions.\n",
+                constraint_string.size(), seq_length);
+        exit(EXIT_FAILURE);
+    }
+
+    vector<int> stack;
+    for (int i = 0; i < seq_length; ++i) {
+        const char c = constraint_string[i];
+        constraint_symbols[i] = c;
+        switch (c) {
+            case '.':
+                break;
+            case 'x':
+                constraint_must_unpaired[i] = 1;
+                break;
+            case '|':
+            case '(':
+            case ')':
+                constraint_must_pair[i] = 1;
+                if (c == '(') {
+                    stack.push_back(i);
+                } else if (c == ')') {
+                    if (stack.empty()) {
+                        fprintf(stderr, "[FATAL] Unbalanced ')' in constraint at alignment column %d.\n", i + 1);
+                        exit(EXIT_FAILURE);
+                    }
+                    const int left = stack.back();
+                    stack.pop_back();
+                    constraint_partner[left] = i;
+                    constraint_partner[i] = left;
+                }
+                break;
+            case '<':
+            case '>':
+                // ViennaRNA-style directional pairing constraints; they do not by themselves force pairing.
+                break;
+            default:
+                fprintf(stderr,
+                        "[FATAL] Unsupported constraint character '%c' at alignment column %d. "
+                        "Supported symbols: . x | ( ) < >\n",
+                        c, i + 1);
+                exit(EXIT_FAILURE);
+        }
+    }
+
+    if (!stack.empty()) {
+        fprintf(stderr, "[FATAL] Unbalanced '(' in dot-bracket constraint.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    for (int i = 0; i < seq_length; ++i) {
+        if (constraint_must_pair[i] && constraint_must_unpaired[i]) {
+            fprintf(stderr, "[FATAL] Contradictory constraint at alignment column %d.\n", i + 1);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
+bool BeamCKYParser::pair_allowed_by_constraint(int i, int j) const {
+    if (constraint_string.empty())
+        return true;
+    if (i < 0 || j < 0 || i >= seq_length || j >= seq_length || i >= j)
+        return false;
+
+    if (constraint_must_unpaired[i] || constraint_must_unpaired[j])
+        return false;
+
+    // '(' and ')' require their exact specified partner.
+    if ((constraint_partner[i] != -1 && constraint_partner[i] != j) ||
+        (constraint_partner[j] != -1 && constraint_partner[j] != i))
+        return false;
+
+    // '<' pairs downstream; '>' pairs upstream.
+    if (constraint_symbols[i] == '>' || constraint_symbols[j] == '<')
+        return false;
+
+    // A candidate pair must not cross any explicitly forced pair.
+    for (int a = 0; a < seq_length; ++a) {
+        const int b = constraint_partner[a];
+        if (b <= a)
+            continue;
+        if ((i < a && a < j && j < b) || (a < i && i < b && b < j))
+            return false;
+    }
+
+    return true;
+}
+
+bool BeamCKYParser::can_be_unpaired(int i, int j) const {
+    if (constraint_string.empty() || i > j)
+        return true;
+    i = max(i, 0);
+    j = min(j, seq_length - 1);
+    for (int k = i; k <= j; ++k) {
+        if (constraint_must_pair[k])
+            return false;
+    }
+    return true;
+}
 
 double BeamCKYParser::get_pscore(int i, int j) {
     if (j < i)
         return get_pscore(j, i);
     if (i < 0 || j >= seq_length || i == j)
         return VALUE_MIN;
-    
+    if (!pair_allowed_by_constraint(i, j))
+        return VALUE_MIN;
+
     int j_adj = j - (i + 1);
     if (pscore[i][j_adj] == VALUE_MIN) {
         pscore[i][j_adj] = _make_pscores_ij(i, j);
@@ -289,6 +499,12 @@ double BeamCKYParser::get_pscore(int i, int j) {
 }
 
 bool BeamCKYParser::check_pairable_ij(int i, int j) {
+    // An explicitly specified '(' ... ')' pair must not be discarded by the
+    // normal pairability threshold. Its score is still included by the DP.
+    if (!constraint_string.empty() && i >= 0 && j >= 0 &&
+        i < seq_length && j < seq_length &&
+        ((constraint_partner[i] == j) || (constraint_partner[j] == i)))
+        return true;
     return get_pscore(i, j) >= pscore_threshold;
 }
 
@@ -463,6 +679,8 @@ void BeamCKYParser::parse_alifold(std::vector<std::string> &MSA, float **ribo, v
 
 
     BeamCKYParser::MSA = MSA;
+    seq_length = static_cast<int>(MSA[0].length());
+    initialize_constraints();
     BeamCKYParser::ribo = ribo;
     BeamCKYParser::SS_fast = SS_fast;
     BeamCKYParser::a2s_fast = a2s_fast;
@@ -530,7 +748,8 @@ BeamCKYParser::BeamCKYParser(
     string bpp_file_name,
     string mea_file_name,
     string threshknot_file_name,
-    string centroid_file_name
+    string centroid_file_name,
+    string constraint_string
     ): 
     beam(beam_size),
     is_verbose(verbose),
@@ -547,10 +766,66 @@ BeamCKYParser::BeamCKYParser(
     bpp_file_name(bpp_file_name),
     mea_file_name(mea_file_name),
     threshknot_file_name(threshknot_file_name),
-    centroid_file_name(centroid_file_name)
+    centroid_file_name(centroid_file_name),
+    constraint_string(constraint_string)
     {
         initialize();
     }
+
+float **load_ribosum_file(const string &path) {
+    // file row/column k (AU CG GC GU UA UG) -> LinearAliFold pair type
+    static const int file_to_type[6] = {5, 1, 2, 3, 6, 4};
+    
+    ifstream in(path);
+    if (!in) {
+        fprintf(stderr, "[FATAL] cannot open RIBOSUM file: %s\n", path.c_str());
+        exit(1);
+    }
+    
+    vector<vector<double>> rows;
+    for (string line; getline(in, line);) {
+        size_t start = line.find_first_not_of(" \t\r");
+        if (start == string::npos || line[start] == '#')
+            continue;
+        istringstream fields(line);
+        vector<double> row;
+        for (double v; fields >> v;)
+            row.push_back(v);
+        if (row.size() != 6) {
+            fprintf(stderr, "[FATAL] %s: expected 6 numbers per row, got %zu: \"%s\"\n",
+                    path.c_str(), row.size(), line.c_str());
+            exit(1);
+        }
+        rows.push_back(row);
+        if (rows.size() == 6)
+            break;
+    }
+    if (rows.size() != 6) {
+        fprintf(stderr, "[FATAL] %s: expected 6 matrix rows, found %zu\n",
+                path.c_str(), rows.size());
+        exit(1);
+    }
+    
+    float **ribo = (float **)vrna_alloc(7 * sizeof(float *));
+    for (int i = 0; i < 7; i++)
+        ribo[i] = (float *)vrna_alloc(7 * sizeof(float));
+    
+    for (int r = 0; r < 6; r++) {
+        for (int c = 0; c < 6; c++) {
+            double v = rows[r][c];
+            ribo[file_to_type[r]][file_to_type[c]] = static_cast<float>(v);
+        }
+    }
+    
+    // _make_pscores_ij only reads ribo[k][l] with k <= l; warn if the file
+    // was not symmetric, since the lower triangle would then be ignored.
+    for (int k = 1; k <= 6; k++)
+        for (int l = k + 1; l <= 6; l++)
+            if (fabs(ribo[k][l] - ribo[l][k]) > 1e-6)
+                fprintf(stderr, "[WARNING] %s is not symmetric at (%d,%d); "
+                                "only the upper triangle is used\n", path.c_str(), k, l);
+    return ribo;
+}
 
 int main(int argc, char **argv) {
     struct timeval parse_alifold_starttime, parse_alifold_endtime;
@@ -570,6 +845,8 @@ int main(int argc, char **argv) {
     string mea_file_name;
     string threshknot_file_name;
     string centroid_file_name;
+    string ribosum_file_name;
+    string constraint_string;
     
     // pairability score parameters
     float pscore_beta;
@@ -601,6 +878,8 @@ int main(int argc, char **argv) {
         mea_file_name = argv[14];
         threshknot_file_name = argv[15];
         centroid_file_name = argv[16];
+        ribosum_file_name = argv[17];
+        constraint_string = argv[18];
     }
 
     std::vector<std::string> MSA;
@@ -626,12 +905,20 @@ int main(int argc, char **argv) {
     auto MSA_seq_length = MSA[0].size();
 
     auto ribo = get_ribosum(MSA, n_seq, MSA_seq_length);
+
+    if (!ribosum_file_name.empty() && ribosum_file_name != "-") {
+        float **delta = load_ribosum_file(ribosum_file_name);
+        for (int a = 1; a <= 6; a++)
+            for (int b = 1; b <= 6; b++)
+                ribo[a][b] += delta[a][b];
+    }
+    
     vector<float> smart_gap;
     vector<vector<int>> a2s_fast, s5_fast, s3_fast, SS_fast;
     a2s_prepare_is(MSA, n_seq, MSA_seq_length, a2s_fast, s5_fast, s3_fast, SS_fast, smart_gap);
 
     BeamCKYParser parser(beamsize, is_verbose, multi_approx, partition_mode, use_lazy_outside, pscore_threshold, pscore_beta, pscore_delta, mea_gamma, \
-                        std::numeric_limits<float>::min(), threshknot_threshold, sampling_size, bpp_file_name, mea_file_name, threshknot_file_name, centroid_file_name);
+                        std::numeric_limits<float>::min(), threshknot_threshold, sampling_size, bpp_file_name, mea_file_name, threshknot_file_name, centroid_file_name, constraint_string);
     parser.parse_alifold(MSA, ribo, a2s_fast, s5_fast, s3_fast, SS_fast, smart_gap);
 
     if (is_verbose) {
@@ -647,6 +934,7 @@ int main(int argc, char **argv) {
         printf("Pairability-Score Delta: %.2f\n", parser.pscore_delta);
         printf("Threshknot Threshold: %.2f\n", parser.threshknot_threshold);
         printf("MEA Gamma: %.2f\n", parser.mea_gamma);
+        printf("Hard constraints: %s\n", parser.constraint_string.empty() ? "None" : parser.constraint_string.c_str());
         printf("Sampling Size: %d\n", parser.sampling_size);
 
         printf("\nBPP File Name: %s\n", parser.bpp_file_name.size() > 0 ? parser.bpp_file_name.c_str() : "None");
